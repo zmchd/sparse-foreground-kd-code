@@ -1,40 +1,50 @@
-"""CPU metric reduction and paired statistics. Run with ordinary Python assertions enabled."""
+"""CPU metric reduction and paired statistics."""
 import argparse, json, statistics, math
 from pathlib import Path
 
 def holm(rows):
+ if any(not 0 <= row["p"] <= 1 for row in rows): raise ValueError("Invalid probability")
  v=0
  for i,row in enumerate(sorted(rows,key=lambda r:r['p'])):
   row['holm']=v=min(1,max(v,(len(rows)-i)*row['p']))
-def check(r,n,k):
- if not 0<k<n: raise ValueError("Provide both positive and empty images")
- a=r['per_image'];assert len(a)==n and not r.get('skipped') and r.get('buffer_fingerprint_stable',True)
- j=[];b=[];rb=[];p=[];q=[];f=0;pix=0;den=0;eps=1.e-7
- for x in a:
-  tp,fp,fn,tn=[x[i] for i in ['tp','fp','fn','tn']]
-  gt=tp+fn; size=tp+fp+fn+tn
-  assert gt==x['gt_fg_px'] and tp+fp==x['pred_fg_px'] and math.prod(x['native_hw'])==size
-  iou=(tp+eps)/(tp+fp+fn+eps); bg=(tn+eps)/(tn+fp+fn+eps)
-  j.append(iou);b.append((iou+bg)/2);rb.append((eps/(gt+eps)+(size-gt+eps)/(size+eps))/2)
-  if gt:p.append(iou);q.append(b[-1])
-  else:f+=int(fp>0);pix+=fp;den+=size
- assert len(p)==k
- d=dict(global_iou=100*sum(j)/n,fb=100*sum(b)/n,nz=100*sum(p)/k,nzfb=100*sum(q)/k,fpr=100*f/(n-k),pixel=100*pix/den)
- ref={'FB-IoU_percent':100*sum(rb)/n, 'mIoU_percent':100*sum(eps/(x['gt_fg_px']+eps) for x in a)/n}
- d.update(false_images=f,gain=d['global_iou']-ref['mIoU_percent'],gainfb=d['fb']-ref['FB-IoU_percent'])
- d.update(win=int(min(d['gain'],d['gainfb'])>1.e-6),utility=(k*d['nz']-(n-k)*d['fpr'])/n)
- assert abs(d['utility']-d['gain'])<1.1e-5
- return d
-
 def summarize(rows):
-    """Supply rows with integer tp, fp, fn, tn and native_hw. Empty masks use the same smoothing as other masks."""
-    if not __debug__:
-        raise RuntimeError("Use Python with assertions enabled")
-    if any(any(type(x[k]) is not int or x[k]<0 for k in ('tp','fp','fn','tn')) for x in rows):
-        raise ValueError("Counts must be nonnegative integers")
-    a=[dict(x,gt_fg_px=x['tp']+x['fn'],pred_fg_px=x['tp']+x['fp']) for x in rows]
-    k=sum(x['gt_fg_px']>0 for x in a)
-    return check(dict(per_image=a),len(a),k)
+    """Reduce native-size integer counts, rejecting malformed or contradictory input."""
+    j, b, rb, p, q = [], [], [], [], []
+    f = pix = den = 0
+    eps = 1e-7
+    refs = []
+    for i, x in enumerate(rows):
+        hw = x.get("native_hw") if isinstance(x, dict) else None
+        if not isinstance(hw, (tuple,list)) or len(hw)!=2 or any(type(v)!=int or v<=0 for v in hw):
+            raise ValueError(f"Invalid height or width at row {i}")
+        counts = [x.get(key) for key in ("tp","fp","fn","tn")]
+        if any(type(v)!=int or v<0 for v in counts) or sum(counts)!=math.prod(hw):
+            raise ValueError(f"Invalid confusion counts at row {i}")
+        tp,fp,fn,tn = counts
+        gt, size = tp+fn, sum(counts)
+        if x.get("gt_fg_px",gt)!=gt or x.get("pred_fg_px",tp+fp)!=tp+fp:
+            raise ValueError(f"Inconsistent foreground totals at row {i}")
+        iou = (tp+eps)/(tp+fp+fn+eps)
+        bg = (tn+eps)/(tn+fp+fn+eps)
+        j.append(iou)
+        b.append((iou+bg)/2)
+        refs.append(eps/(gt+eps))
+        rb.append((refs[-1]+(size-gt+eps)/(size+eps))/2)
+        if gt:
+            p.append(iou)
+            q.append(b[-1])
+        else:
+            f+=int(fp>0)
+            pix+=fp
+            den+=size
+    n,k = len(j),len(p)
+    if not 0<k<n:
+        raise ValueError("Provide both positive and empty images")
+    d=dict(global_iou=100*sum(j)/n,fb=100*sum(b)/n,nz=100*sum(p)/k,nzfb=100*sum(q)/k,
+           fpr=100*f/(n-k),pixel=100*pix/den,false_images=f)
+    d.update(gain=d["global_iou"]-100*sum(refs)/n,gainfb=d["fb"]-100*sum(rb)/n)
+    d.update(win=int(min(d["gain"],d["gainfb"])>1e-6),utility=(k*d["nz"]-(n-k)*d["fpr"])/n)
+    return d
 
 def paired(differences):
     """Pointwise mean interval and exact two-sided sign probability. Ties are omitted from the sign test."""

@@ -187,7 +187,7 @@ def balanced_key(metrics, epoch):
 
 
 @torch.no_grad()
-def evaluate(heads, cache, shapes, val_eps, dev, limit):
+def evaluate(heads, cache, shapes, val_eps, dev, limit, exact=False):
     feats, masks = cache[0], cache[1]
     for h in heads.values():
         h.eval()
@@ -227,7 +227,12 @@ def evaluate(heads, cache, shapes, val_eps, dev, limit):
         pos = [r for r in rows if r['gt_fg_px'] > 0]
         empty = [r for r in rows if r['gt_fg_px'] == 0]
         ref_miou = [1.0 if r['gt_fg_px'] == 0 else 0.0 for r in rows]
+        # Historic teacher proxy treats the background IoU as perfect on all images.
         ref_fb = [(v + 1.0) / 2 for v in ref_miou]
+        if exact:
+            ref_miou = [1e-7/(r["gt_fg_px"]+1e-7) for r in rows]
+            ref_fb = [(v+(r["total_px"]-r["gt_fg_px"]+1e-7)/(r["total_px"]+1e-7))/2
+                      for v,r in zip(ref_miou,rows)]
         out[k] = {
             'mIoU': float(np.mean([r['iou'] for r in rows]) * 100) if rows else 0.0,
             'FB-IoU': float(np.mean([r['fb_iou'] for r in rows]) * 100) if rows else 0.0,
@@ -247,6 +252,7 @@ def evaluate(heads, cache, shapes, val_eps, dev, limit):
 
 def main():
     ap = argparse.ArgumentParser()
+    ap.add_argument("--exact_background",action="store_true",help="New experiments only: use true all-background IoU")
     ap.add_argument('--train_manifest', required=True)
     ap.add_argument('--val_manifest', required=True)
     ap.add_argument('--epochs', type=int, default=20)
@@ -319,7 +325,7 @@ def main():
         t0 = time.time()
         for (q, qm, s, sm) in train_eps:
             if q not in feats or s not in feats:
-                continue
+                raise RuntimeError("Missing training features")
             qf, sf = feats[q], feats[s]
             mi = compute_match_feat(sf, masks[s], qf, dev)
             gt = gpu_gt(masks[q], dev)
@@ -354,7 +360,7 @@ def main():
 
         if (ep + 1) % args.val_interval == 0 or (ep + 1) == args.epochs:
             m = evaluate(heads, vcache, vcache[2] if len(vcache) > 2 else {},
-                         val_eps, dev, args.val_episodes)
+                         val_eps, dev, args.val_episodes, exact=args.exact_background)
             rec['val'] = m
             for k in heads:
                 key = balanced_key(m[k], ep + 1)
@@ -410,7 +416,7 @@ def main():
                     'n_params': n_par[k], 'final_epoch': True, 'config': head_config(k)},
                    out_dir / ('final_match_%s.pt' % k))
 
-    summary = {'train_manifest': args.train_manifest, 'val_manifest': args.val_manifest,
+    summary = {'exact_background': args.exact_background, 'train_manifest': args.train_manifest, 'val_manifest': args.val_manifest,
                'official_test_used': False, 'epochs': args.epochs, 'lr': args.lr, 'seed': args.seed,
                'canvas': args.canvas_size, 'n_params': n_par,
                'param_parity_pct': 100.0 * (n_par['query_only'] - n_par['privileged']) / n_par['privileged'],

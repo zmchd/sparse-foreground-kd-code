@@ -8,6 +8,7 @@ import random
 import hashlib
 import argparse
 import importlib.util
+from pathlib import Path
 import numpy as np
 from tqdm import tqdm
 
@@ -217,7 +218,7 @@ def validate(student, dataset, device, max_episodes=500):
 
             logits, _ = student(img_tensor)
             if logits is None:
-                continue
+                raise RuntimeError("No logits for evaluation episode")
 
             gt_mask_lowres = F.interpolate(
                 gt_mask, size=logits.shape[-2:], mode='nearest',
@@ -261,7 +262,7 @@ def eval_miou(student, dataset, device, max_episodes=500):
 
             logits, _ = student(img_tensor)
             if logits is None:
-                continue
+                raise RuntimeError("No logits for evaluation episode")
 
             # Resize to original resolution for proper IoU
             logits_resized = F.interpolate(
@@ -359,7 +360,12 @@ def parse_args():
     parser.add_argument('--val_interval', type=int, default=1)
     parser.add_argument('--val_episodes', type=int, default=500)
     parser.add_argument('--run_name', type=str, default=None)
+    parser.add_argument('--match_student_init',action='store_true',
+                        help='New experiments only: reseed before student construction and fresh episode loop')
     parser.add_argument('--resume', type=str, default=None, help='Resume from checkpoint path')
+    parser.add_argument('--allow_unpinned_resume', action='store_true',
+                        help='Allow trusted legacy checkpoints or unresolved input hashes when resuming. '
+                             'Training arguments and any recorded hashes must still match.')
     parser.add_argument('--student_init_ckpt', type=str, default=None,
                         help='Optional prior student checkpoint used only for initialization')
     parser.add_argument('--teacher_cache_dir', type=str, default=None,
@@ -422,6 +428,104 @@ def parse_args():
     return parser.parse_args()
 
 
+RESUME_RUNTIME_OPTIONS = {'resume', 'save_dir', 'log_interval', 'allow_unpinned_resume'}
+
+
+def load_resume_checkpoint(args):
+    if not args.resume:
+        return None
+    # Check the recipe before allocating teacher, student or optimiser state.
+    checkpoint = torch.load(args.resume, map_location='cpu', weights_only=False)
+    required = {'epoch', 'optimizer', 'scheduler', 'rng_state', 'log_data', 'student_state',
+                'kd_loss_state', 'config', 'initial_trainable_sha256'}
+    if not required.issubset(checkpoint):
+        raise ValueError('Use an epoch or latest checkpoint with complete state')
+    saved = dict(checkpoint['config'])
+    saved.setdefault('match_student_init', False)
+    current = vars(args)
+    fields = (saved.keys() | current.keys()) - RESUME_RUNTIME_OPTIONS
+    changed = sorted(key for key in fields
+                     if key not in saved or key not in current or saved[key] != current[key])
+    if changed:
+        raise ValueError('Resume training arguments differ: ' + ', '.join(changed))
+    return checkpoint
+
+
+def resolve_teacher_assets(args):
+    if args.no_kd:
+        return None, None
+    bpe_path = os.path.join(project_dir, 'sam3', 'sam3', 'assets', 'bpe_simple_vocab_16e6.txt.gz')
+    if not os.path.exists(bpe_path):
+        bpe_path = './sam3/sam3/sam3/assets/bpe_simple_vocab_16e6.txt.gz'
+    if not os.path.exists(bpe_path):
+        bpe_path = os.environ.get('REPRO_BPE', os.path.join(project_dir, 'sam3', 'assets',
+                                                         'bpe_simple_vocab_16e6.txt.gz'))
+    checkpoint = args.sam3_ckpt or os.path.join(project_dir, '..', 'sam3_weights', 'sam3.pt')
+    if args.sam3_ckpt and not os.path.isfile(checkpoint):
+        raise FileNotFoundError(f'--sam3_ckpt does not exist: {checkpoint}')
+    if not os.path.exists(checkpoint):
+        checkpoint = 'weights/sam3.pt'
+    if not os.path.exists(checkpoint):
+        checkpoint = os.environ.get('REPRO_SAM3_CKPT', 'weights/sam3.pt')
+    return checkpoint, bpe_path
+
+
+def hash_file(path):
+    digest = hashlib.sha256()
+    with Path(path).open('rb') as handle:
+        for block in iter(lambda: handle.read(1024 * 1024), b''):
+            digest.update(block)
+    return digest.hexdigest()
+
+
+def bind_resume_inputs(args, data_root, teacher_checkpoint, bpe_path, resume_checkpoint):
+    """Bind the manifests and actual local model inputs used by this run."""
+    inputs = {
+        'train_manifest': args.train_manifest,
+        'val_manifest': args.val_manifest,
+    }
+    if args.student_init_ckpt:
+        inputs['student_init_ckpt'] = args.student_init_ckpt
+    if args.weight_path or not args.no_pretrained:
+        inputs['weight_path'] = args.weight_path
+    if not args.no_kd:
+        inputs.update(match_ckpt=args.match_ckpt, sam3_ckpt=teacher_checkpoint, bpe=bpe_path)
+
+    saved = resume_checkpoint.get('resume_inputs') if resume_checkpoint is not None else None
+    if resume_checkpoint is not None and saved is None and not args.allow_unpinned_resume:
+        raise ValueError('Resume checkpoint has no input hashes. Use --allow_unpinned_resume only '
+                         'after verifying the legacy inputs independently.')
+
+    data_root = str(Path(data_root).resolve())
+    if saved is not None and data_root != saved['data_root']:
+        raise ValueError('Resume data root changed')
+
+    hashes = {}
+    unpinned = []
+    for label, path in inputs.items():
+        recorded = saved['sha256'].get(label) if saved is not None else None
+        if path and Path(path).is_file():
+            hashes[label] = hash_file(path)
+        else:
+            unpinned.append(label)
+        if recorded is not None and recorded != hashes.get(label):
+            raise ValueError(f'Resume input changed: {label}')
+    # A pin present in the old checkpoint must not silently disappear.
+    if saved is not None and saved['sha256'].keys() - hashes.keys():
+        raise ValueError('Resume inputs no longer cover the recorded hashes')
+
+    if resume_checkpoint is not None:
+        missing_proof = set(unpinned)
+        if saved is not None:
+            missing_proof.update(saved['unpinned'])
+            missing_proof.update(hashes.keys() - saved['sha256'].keys())
+        if missing_proof and not args.allow_unpinned_resume:
+            raise ValueError('Resume inputs lack verifiable hashes: ' + ', '.join(sorted(missing_proof)))
+        if saved is None or missing_proof:
+            print('WARNING: Resuming with unverified legacy inputs by explicit request.', flush=True)
+    return {'data_root': data_root, 'sha256': hashes, 'unpinned': sorted(unpinned)}
+
+
 def setup_seed(seed):
     random.seed(seed)
     np.random.seed(seed)
@@ -448,6 +552,9 @@ def main():
         'PLANTSEG_DATA_ROOT',
         'data/plantseg',
     )
+    resume_checkpoint = load_resume_checkpoint(args)
+    teacher_checkpoint, bpe_path = resolve_teacher_assets(args)
+    resume_inputs = bind_resume_inputs(args, data_root, teacher_checkpoint, bpe_path, resume_checkpoint)
 
     run_name = args.run_name or (
         f"kd_match_yolo{args.yolo_version}{args.student_size}"
@@ -523,24 +630,9 @@ def main():
     if args.no_kd:
         print("  No-KD baseline: teacher load and teacher forward skipped")
     else:
-
-        bpe_path = os.path.join(project_dir, "sam3", "sam3", "assets", "bpe_simple_vocab_16e6.txt.gz")
-        if not os.path.exists(bpe_path):
-            bpe_path = "./sam3/sam3/sam3/assets/bpe_simple_vocab_16e6.txt.gz"
-        if not os.path.exists(bpe_path):
-            bpe_path = os.environ.get("REPRO_BPE", os.path.join(project_dir, "sam3", "assets", "bpe_simple_vocab_16e6.txt.gz"))
-
-        ckpt_path = args.sam3_ckpt or os.path.join(project_dir, "..", "sam3_weights", "sam3.pt")
-        if args.sam3_ckpt and not os.path.exists(ckpt_path):
-            raise FileNotFoundError(f'--sam3_ckpt does not exist: {ckpt_path}')
-        if not os.path.exists(ckpt_path):
-            ckpt_path = "weights/sam3.pt"
-        if not os.path.exists(ckpt_path):
-            ckpt_path = os.environ.get("REPRO_SAM3_CKPT", "weights/sam3.pt")
-
         model = build_sam3_image_model(
-            bpe_path=bpe_path, checkpoint_path=ckpt_path,
-            load_from_HF=(not os.path.exists(ckpt_path)), device=device,
+            bpe_path=bpe_path, checkpoint_path=teacher_checkpoint,
+            load_from_HF=(not os.path.exists(teacher_checkpoint)), device=device,
         )
         model.eval()
         for param in model.parameters():
@@ -569,6 +661,8 @@ def main():
     # If refine is explicitly disabled but hidden not set, default to 64 (old architecture)
     if head_refine is False and head_hidden is None:
         head_hidden = 64
+    if args.match_student_init:
+        setup_seed(args.seed)
     student = YOLOSegStudent(model_size=args.student_size,
                              pretrained=not args.no_pretrained and args.weight_path is None,
                              yolo_version=args.yolo_version,
@@ -831,10 +925,13 @@ def main():
     start_epoch = 0
     best_fb_iou = float('-inf')
     log_data = []
-    if args.resume and os.path.exists(args.resume):
+    if resume_checkpoint is not None:
         print(f"\n  Resuming from {args.resume} ...")
-        ckpt = torch.load(args.resume, map_location=device, weights_only=False)
-        student.load_state_dict(ckpt['student_state'], strict=False)
+        ckpt = resume_checkpoint
+        del resume_checkpoint
+        if ckpt['initial_trainable_sha256'] != initial_trainable_sha256:
+            raise ValueError('Resume initial trainable weights differ')
+        student.load_state_dict(ckpt['student_state'], strict=True)
         if 'kd_loss_state' in ckpt:
             kd_loss_fn.load_state_dict(ckpt['kd_loss_state'])
             # protocol_v2: v1 bounded each *use* of the log-variance rather
@@ -867,6 +964,7 @@ def main():
         else:
             print('  WARNING: legacy checkpoint has no RNG state; resume is not bitwise identical.')
         print(f"  Resumed at epoch {start_epoch}")
+        del ckpt
 
     # ---- Training loop ----
     print("\n[4/4] Starting KD training (Match teacher)...")
@@ -874,7 +972,7 @@ def main():
 
     # Student/teacher initialization is already fixed by --seed. From here onward,
     # an optional --episode_seed controls only episode order and runtime randomness.
-    if args.episode_seed != args.seed and not args.resume:
+    if (args.match_student_init or args.episode_seed != args.seed) and not args.resume:
         setup_seed(args.episode_seed)
     trace_path = os.path.join(args.save_dir, f'{run_name}_steps.jsonl')
     trace_fp = open(trace_path, 'a', encoding='utf-8', buffering=1)
@@ -972,7 +1070,7 @@ def main():
 
                 s_logits, s_feats = student(img_tensor)
                 if s_logits is None or s_feats is None:
-                    continue
+                    raise RuntimeError("Incomplete training episode")
 
                 # ---- Spatial alignment ----
                 t_logits_resized = F.interpolate(
@@ -1285,6 +1383,7 @@ def main():
             'log_data': log_data,
             'initial_trainable_sha256': initial_trainable_sha256,
             'config': vars(args),
+            'resume_inputs': resume_inputs,
         }
         atomic_torch_save(epoch_payload, latest_path)
         # Keep every epoch, not only latest/best: validation-only selection and
@@ -1318,7 +1417,7 @@ def main():
     final_test_metrics = {}
     if os.path.exists(best_ckpt):
         ckpt = torch.load(best_ckpt, map_location=device, weights_only=False)
-        student.load_state_dict(ckpt['student_state'], strict=False)
+        student.load_state_dict(ckpt['student_state'], strict=True)
         student.eval()
         final_metrics = eval_miou(student, val_dataset, device, max_episodes=args.val_episodes)
         print(f"  Final mIoU:      {final_metrics['mIoU']:.2f}%")
@@ -1343,6 +1442,7 @@ def main():
         'run_name': run_name,
         'config': vars(args),
         'initial_trainable_sha256': initial_trainable_sha256,
+        'resume_inputs': resume_inputs,
         'step_trace': trace_path,
         'best_fb_iou': best_fb_iou,
         'final_metrics': final_metrics,

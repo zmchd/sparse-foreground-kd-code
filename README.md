@@ -30,3 +30,15 @@ No complete historical experiment can be reproduced from the code alone. Histori
 ## License
 
 MIT for the included source and documentation. See THIRD_PARTY_NOTICES.md for separate dependencies.
+
+## Validation and future experiments
+
+Historical comparisons match seed labels and episode order. Constructing a teacher before the student can consume a different sequence of random numbers. Check the initial trainable parameter digest in each log. For new matched-initialisation experiments, pass --match_student_init to the student trainer in **both** arms. This resets the student seed before construction and the episode seed before a fresh loop. For new teacher fits, --exact_background uses native mask counts for the validation reference. Without this switch the teacher uses the original proxy. Neither option changes published results. The historical queue omits both flags. Use the trainer entry points directly for the new protocol.
+
+Resume from an epoch or latest checkpoint with the same training arguments. Logging frequency, output directory and the resume path can change. For a fully verified resume, use local training and validation manifests and explicit local pretrained student weights when applicable. The trainer records the hashes of these files, any supplied student initialisation checkpoint, and the resolved SAM3 checkpoint, matching head and tokenizer vocabulary when distillation is active. It checks these hashes before training. Changes to the underlying image files and external project code are outside this check. Keep them fixed across a run.
+
+Older checkpoints lack these hashes. After independently confirming the original inputs, add `--allow_unpinned_resume` to resume from a trusted legacy checkpoint or use inputs for which a hash is unavailable. This option never permits different training arguments or changes to a recorded file hash. The resumed run records the hashes available to it. A matching recipe and episode order do not guarantee bitwise identical GPU training.
+
+Step traces append after interruptions. Keep the last record for each epoch and step and verify the reconstructed mean loss against that epoch. The selector recomputes positive and empty episode counts from the fixed 500-episode validation manifest. It checks each epoch's counts and recomputes the false-alarm rate for selection. If the training log records the manifest hash, the selector verifies it as well.
+
+Evaluation binds selections, checkpoints and test lists to hashes and rejects any existing evaluation folder or freeze. After interruption, keep the prior folder for audit and copy the unchanged selection index into a fresh output root to score again. Do not select again. Use only trusted local model files.
